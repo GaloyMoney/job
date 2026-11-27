@@ -169,7 +169,15 @@ impl JobInitializer for TenantJobInitializer {
 ### Setup
 
 In order to use the jobs crate migrations need to run on Postgres to initialize the tables.
-You can either let the library run them, copy them into your project or add them to your migrations via code.
+You can either let the library run them, copy them into your project, or run the crate's
+migrator yourself.
+
+Job records its migrations in a `_sqlx_migrations_job` table of its own, so they can share a
+database with another crate's migration set without version or checksum collisions.
+
+> **Upgrading a database migrated into `_sqlx_migrations`:** the new bookkeeping table starts
+> empty, so running the migrations against such a database fails with "already exists". Recreate
+> the database, or copy the applied rows into `_sqlx_migrations_job` before starting.
 
 Option 1.
 Let the library run the migrations - this is useful when you are not using sqlx in the rest of your project.
@@ -196,10 +204,9 @@ cp ./migrations/20250904065521_job_setup.sql <path>/<to>/<your>/<project>/migrat
 > there is no in-place upgrade path.
 
 Option 3.
-You can also add the job migrations in code when you run your own migrations without copying the file:
+You can run the crate's migrator directly, into its own bookkeeping table:
 ```rust
-use job::IncludeMigrations;
-sqlx::migrate!().include_job_migrations().run(&pool).await?;
+job::MIGRATOR.run(&pool).await?;
 ```
 
 ### Optional Features
