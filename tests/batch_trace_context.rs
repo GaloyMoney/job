@@ -7,8 +7,8 @@ mod helpers;
 use async_trait::async_trait;
 use job::{
     BatchedJobInitializer, BatchedJobRunner, CurrentBatchedJob, CurrentJob, Job,
-    JobBatchCompletion, JobCompletion, JobId, JobInitializer, JobRunner, JobSpawner, JobSvcConfig,
-    JobTerminalState, JobType, Jobs,
+    JobBatchCompletion, JobCompletion, JobId, JobInitializer, JobRunner, JobSpawner, JobSpec,
+    JobSvcConfig, JobTerminalState, JobType, Jobs,
 };
 use opentelemetry::{
     Context,
@@ -126,13 +126,16 @@ impl Telemetry {
 
 fn producer_span(trace_id: &str, span_id: &str) -> tracing::Span {
     let span = tracing::info_span!(parent: None, "test.producer");
-    span.set_parent(Context::new().with_remote_span_context(SpanContext::new(
-        TraceId::from_hex(trace_id).expect("producer trace id"),
-        SpanId::from_hex(span_id).expect("producer parent span id"),
-        TraceFlags::SAMPLED,
-        true,
-        TraceState::from_key_value([("galoy", "retain")]).expect("retention state"),
-    )))
+    span.set_parent(
+        Context::new().with_remote_span_context(SpanContext::new(
+            TraceId::from_hex(trace_id).expect("producer trace id"),
+            SpanId::from_hex(span_id).expect("producer parent span id"),
+            TraceFlags::SAMPLED,
+            true,
+            TraceState::from_key_value([("galoy", "retain"), ("vendor", "state")])
+                .expect("retention state"),
+        )),
+    )
     .expect("remote parent applies before activation");
     span
 }
@@ -174,6 +177,131 @@ fn linked_job_id(link: &opentelemetry::trace::Link) -> String {
             })
         })
         .expect("link job.id")
+}
+
+fn captured_producer(
+    trace_id: &str,
+    parent_span_id: &str,
+) -> (es_entity::context::TracingContext, SpanContext) {
+    let producer = producer_span(trace_id, parent_span_id);
+    let identity = producer.context().span().span_context().clone();
+    let context = producer.in_scope(|| {
+        es_entity::context::TracingContext::current().expect("active producer context")
+    });
+    (context, identity)
+}
+
+fn execution_for(spans: &[SpanData], id: JobId) -> &SpanData {
+    let id = id.to_string();
+    spans
+        .iter()
+        .find(|span| {
+            span.name == "job.execute_job"
+                && span.attributes.iter().any(|attribute| {
+                    attribute.key.as_str() == "job_id" && attribute.value.as_str() == id
+                })
+        })
+        .expect("execution for spawned job")
+}
+
+fn assert_context(span: &SpanData, producer: &SpanContext) {
+    assert_eq!(span.span_context.trace_id(), producer.trace_id());
+    assert_eq!(span.parent_span_id, producer.span_id());
+    assert_eq!(span.span_context.trace_state().get("galoy"), Some("retain"));
+    assert_eq!(span.span_context.trace_state().get("vendor"), Some("state"));
+}
+
+#[tokio::test]
+async fn bulk_specs_preserve_individual_producers_and_current_context_fallback()
+-> anyhow::Result<()> {
+    let telemetry = Telemetry::install();
+    let pool = helpers::init_pool().await?;
+    let config = JobSvcConfig::builder().pool(pool).build().unwrap();
+    let mut jobs = Jobs::init(config).await?;
+    let spawner = jobs.add_initializer(PlainJobInitializer {
+        job_type: helpers::job_type("bulk-explicit-trace-context"),
+    });
+    let (first_context, first_producer) =
+        captured_producer("00000000000000000000000000000005", "0000000000000005");
+    let (second_context, second_producer) =
+        captured_producer("00000000000000000000000000000006", "0000000000000006");
+    let resident = producer_span("00000000000000000000000000000007", "0000000000000007");
+    let resident_trace = resident.context().span().span_context().trace_id();
+    let first = JobId::new();
+    let second = JobId::new();
+    let fallback = JobId::new();
+    let dedup_key = helpers::unique("producer-context");
+    let handles = spawner
+        .spawn_all(vec![
+            JobSpec::new(first, NoopConfig)
+                .tracing_context(first_context)
+                .dedup_key(dedup_key.clone()),
+            JobSpec::new(second, NoopConfig).tracing_context(second_context.clone()),
+            JobSpec::new(fallback, NoopConfig),
+            JobSpec::new(JobId::new(), NoopConfig)
+                .tracing_context(second_context.clone())
+                .dedup_key(dedup_key.clone()),
+        ])
+        .instrument(resident)
+        .await?;
+    assert_eq!(handles.len(), 4);
+    assert!(handles[0].created());
+    assert!(!handles[3].created());
+    assert_eq!(handles[3].id(), first);
+    let existing = spawner
+        .spawn_spec(
+            JobSpec::new(JobId::new(), NoopConfig)
+                .tracing_context(second_context)
+                .dedup_key(dedup_key),
+        )
+        .await?;
+    assert!(!existing.created());
+    assert_eq!(existing.id(), first);
+    jobs.start_poll().await?;
+    let outcomes = jobs
+        .handles(vec![first, second, fallback])
+        .await_all(Duration::from_secs(30))
+        .await?;
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| outcome.state() == JobTerminalState::Completed)
+    );
+    jobs.shutdown().await?;
+    let spans = telemetry.spans();
+    assert_context(execution_for(&spans, first), &first_producer);
+    assert_context(execution_for(&spans, second), &second_producer);
+    let bulk_spawn = only_span(&spans, "job_spawner.spawn_all_in_op");
+    let fallback = execution_for(&spans, fallback);
+    assert_eq!(fallback.span_context.trace_id(), resident_trace);
+    assert_eq!(fallback.parent_span_id, bulk_spawn.span_context.span_id());
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_spec_preserves_explicit_producer() -> anyhow::Result<()> {
+    let telemetry = Telemetry::install();
+    let pool = helpers::init_pool().await?;
+    let config = JobSvcConfig::builder().pool(pool).build().unwrap();
+    let mut jobs = Jobs::init(config).await?;
+    let spawner = jobs.add_initializer(PlainJobInitializer {
+        job_type: helpers::job_type("single-explicit-trace-context"),
+    });
+    let (context, producer) =
+        captured_producer("00000000000000000000000000000008", "0000000000000008");
+    let id = JobId::new();
+    spawner
+        .spawn_spec(JobSpec::new(id, NoopConfig).tracing_context(context))
+        .await?;
+    jobs.start_poll().await?;
+    let outcome = jobs
+        .handle(id)
+        .await_completion(Duration::from_secs(30))
+        .await?;
+    assert_eq!(outcome.state(), JobTerminalState::Completed);
+    jobs.shutdown().await?;
+    assert_context(execution_for(&telemetry.spans(), id), &producer);
+    Ok(())
 }
 
 #[tokio::test]

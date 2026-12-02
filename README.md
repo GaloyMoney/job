@@ -245,6 +245,14 @@ no caller on the other end of a job to tell no -- so a `Denied` anywhere in the 
 with `.narrow_denied()` into `Fatal(Denied)` on the spot: the span records `error.lane = "fatal"`,
 `error.code = "denied"`, not `"denied"`/`"FORBIDDEN"`.
 
+By default, a job captures the tracing context active when it is spawned. A deferred
+producer can instead pass its serialized `es_entity::context::TracingContext` with
+`JobSpec::new(id, config).tracing_context(producer_context)`. The override applies
+to both `spawn_spec` and each item in `spawn_all`: mixed-producer batches retain
+individual parents and tracestate without replacing bulk inserts with per-item
+spawns. Specs without an override keep the default behavior. Deduplicated specs
+do not replace the surviving job's producer context.
+
 ## Retries: one curve, two bands
 
 A runner's `Err(_)` always means "this attempt failed": the job is retried and **retrying never stops on
