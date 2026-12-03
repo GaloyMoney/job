@@ -53,6 +53,9 @@ pub struct JobSpec<Config> {
     pub dedup_key: Option<String>,
     /// A job to wake once this one is terminal — see [`Self::waiter`].
     pub waiter: Option<JobId>,
+    /// Explicit producer context for this item. `None` captures the active
+    /// context when the job is spawned.
+    pub tracing_context: Option<es_entity::context::TracingContext>,
 }
 
 impl<Config> JobSpec<Config> {
@@ -64,7 +67,16 @@ impl<Config> JobSpec<Config> {
             queue_id: None,
             dedup_key: None,
             waiter: None,
+            tracing_context: None,
         }
+    }
+
+    /// Persist this item's producer context rather than the context active at
+    /// spawning. A bulk spawn can carry a different producer for each item
+    /// without changing its batching, scheduling or deduplication behavior.
+    pub fn tracing_context(mut self, context: es_entity::context::TracingContext) -> Self {
+        self.tracing_context = Some(context);
+        self
     }
 
     /// Register `waiter` to be woken when the job this spec creates (or
@@ -299,7 +311,10 @@ where
             .id(spec.id)
             .job_type(self.job_type.clone())
             .config(spec.config)
-            .maybe_tracing_context(es_entity::context::TracingContext::current())
+            .maybe_tracing_context(
+                spec.tracing_context
+                    .or_else(es_entity::context::TracingContext::current),
+            )
             .maybe_queue_id(spec.queue_id.clone())
             .maybe_unique_key(spec.dedup_key.clone())
             .schedule_at(schedule_at)
@@ -653,7 +668,10 @@ where
                 .id(spec.id)
                 .job_type(self.job_type.clone())
                 .config(spec.config)
-                .maybe_tracing_context(es_entity::context::TracingContext::current())
+                .maybe_tracing_context(
+                    spec.tracing_context
+                        .or_else(es_entity::context::TracingContext::current),
+                )
                 .maybe_queue_id(spec.queue_id.clone())
                 .maybe_unique_key(spec.dedup_key.clone())
                 .schedule_at(schedule_at)
