@@ -1,3 +1,11 @@
+# [job release v0.21.1](https://github.com/GaloyMoney/job/releases/tag/0.21.1)
+
+
+
+### Features
+
+- Preserve explicit producer context per job spec (#263)
+
 # [job release v0.21.0](https://github.com/GaloyMoney/job/releases/tag/0.21.0)
 
 
