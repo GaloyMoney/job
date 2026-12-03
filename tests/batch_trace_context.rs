@@ -21,17 +21,22 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, time::Duration};
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
-use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::{filter::LevelFilter, layer::SubscriberExt};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct NoopConfig;
 
 struct NoopInitializer {
     job_type: JobType,
+    short_circuit: bool,
 }
 
 impl BatchedJobInitializer for NoopInitializer {
     type Config = NoopConfig;
+
+    fn short_circuit(&self) -> bool {
+        self.short_circuit
+    }
 
     fn job_type(&self) -> JobType {
         self.job_type.clone()
@@ -52,10 +57,15 @@ struct NoopRunner;
 
 struct PlainJobInitializer {
     job_type: JobType,
+    short_circuit: bool,
 }
 
 impl JobInitializer for PlainJobInitializer {
     type Config = NoopConfig;
+
+    fn short_circuit(&self) -> bool {
+        self.short_circuit
+    }
 
     fn job_type(&self) -> JobType {
         self.job_type.clone()
@@ -102,12 +112,18 @@ struct Telemetry {
 
 impl Telemetry {
     fn install() -> Self {
+        Self::install_at_level(LevelFilter::INFO)
+    }
+
+    fn install_at_level(level: LevelFilter) -> Self {
         let exporter = InMemorySpanExporter::default();
         let provider = SdkTracerProvider::builder()
             .with_simple_exporter(exporter.clone())
             .build();
-        let subscriber = tracing_subscriber::registry().with(
-            tracing_opentelemetry::layer().with_tracer(provider.tracer("job-trace-context-test")),
+        let subscriber = tracing_subscriber::registry().with(level).with(
+            tracing_opentelemetry::layer()
+                .with_tracer(provider.tracer("job-trace-context-test"))
+                .with_level(true),
         );
         let guard = tracing::subscriber::set_default(subscriber);
         tracing::callsite::rebuild_interest_cache();
@@ -211,6 +227,243 @@ fn assert_context(span: &SpanData, producer: &SpanContext) {
     assert_eq!(span.span_context.trace_state().get("vendor"), Some("state"));
 }
 
+/// Exercise the real poll and post-commit reservation entry points at INFO,
+/// including the hydration that runs before producer contexts are available.
+async fn assert_dispatch_grouping(short_circuit: bool, batched: bool) -> anyhow::Result<()> {
+    let telemetry = Telemetry::install();
+    let pool = helpers::init_pool().await?;
+    let config = JobSvcConfig::builder().pool(pool).build()?;
+    let mut jobs = Jobs::init(config).await?;
+    let spawner = if batched {
+        jobs.add_batched_initializer(NoopInitializer {
+            job_type: helpers::job_type("batch-dispatch-grouping"),
+            short_circuit,
+        })
+    } else {
+        jobs.add_initializer(PlainJobInitializer {
+            job_type: helpers::job_type("dispatch-grouping"),
+            short_circuit,
+        })
+    };
+    jobs.start_poll().await?;
+
+    let first = JobId::new();
+    let second = JobId::new();
+    let (first_context, first_producer) =
+        captured_producer("00000000000000000000000000000011", "0000000000000011");
+    let (second_context, second_producer) =
+        captured_producer("00000000000000000000000000000012", "0000000000000012");
+    // One transaction makes both rows available together. Opting out of
+    // short-circuiting forces the poll path; opting in claims before commit,
+    // so the poll cannot steal these rows from the hook's spawned futures.
+    spawner
+        .spawn_all(vec![
+            JobSpec::new(first, NoopConfig).tracing_context(first_context),
+            JobSpec::new(second, NoopConfig).tracing_context(second_context),
+        ])
+        .await?;
+    let outcomes = jobs
+        .handles(vec![first, second])
+        .await_all(Duration::from_secs(30))
+        .await?;
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| o.state() == JobTerminalState::Completed)
+    );
+    jobs.shutdown().await?;
+    let spans = telemetry.spans();
+
+    let work_name = if short_circuit {
+        "job.dispatch_reserved"
+    } else {
+        "job.load_and_dispatch_claimed"
+    };
+    let other_path = if short_circuit {
+        "job.load_and_dispatch_claimed"
+    } else {
+        "job.dispatch_reserved"
+    };
+    assert!(!spans.iter().any(|s| s.name == other_path));
+    assert!(!spans.iter().any(|s| s.name == "job.poll_and_dispatch"));
+    let work: Vec<_> = spans.iter().filter(|s| s.name == work_name).collect();
+    assert!(!work.is_empty(), "claimed work must have an INFO ancestor");
+    let repo_name = if short_circuit && !batched {
+        "job_repo.find_by_id"
+    } else {
+        "job_repo.find_all"
+    };
+    for ancestor in &work {
+        assert_eq!(ancestor.parent_span_id, SpanId::INVALID);
+        assert_ne!(ancestor.span_context.trace_id(), first_producer.trace_id());
+        assert_ne!(ancestor.span_context.trace_id(), second_producer.trace_id());
+        assert!(
+            spans.iter().any(|s| {
+                s.name == repo_name
+                    && s.parent_span_id == ancestor.span_context.span_id()
+                    && s.span_context.trace_id() == ancestor.span_context.trace_id()
+            }),
+            "{repo_name} must be inside {work_name}; captured names/parents: {:?}",
+            spans
+                .iter()
+                .map(|s| (&s.name, s.parent_span_id, s.span_context.span_id()))
+                .collect::<Vec<_>>()
+        );
+        let n_items = ancestor
+            .attributes
+            .iter()
+            .find(|a| a.key.as_str() == "n_items")
+            .expect("work span item count");
+        assert_eq!(
+            n_items.value.as_str().parse::<usize>()?,
+            ancestor.links.links.len()
+        );
+        assert!(
+            ancestor
+                .attributes
+                .iter()
+                .any(|a| a.key.as_str() == "poller_id")
+        );
+        assert_eq!(ancestor.links.dropped_count, 0);
+    }
+    let work_links: Vec<_> = work.iter().flat_map(|s| &s.links.links).collect();
+    assert_eq!(work_links.len(), 2);
+    for (id, producer) in [(first, &first_producer), (second, &second_producer)] {
+        let link = work_links
+            .iter()
+            .find(|l| linked_job_id(l) == id.to_string())
+            .expect("hydrated job must link its producer to the work ancestor");
+        assert_eq!(link.span_context.trace_id(), producer.trace_id());
+        assert_eq!(link.span_context.span_id(), producer.span_id());
+        assert_eq!(link.span_context.trace_state(), producer.trace_state());
+        if !batched {
+            assert_context(execution_for(&spans, id), producer);
+        }
+    }
+
+    if !short_circuit {
+        let dispatch_name = if batched {
+            "job.dispatch_batches"
+        } else {
+            "job.dispatch_job"
+        };
+        let dispatches: Vec<_> = spans.iter().filter(|s| s.name == dispatch_name).collect();
+        assert_eq!(dispatches.len(), if batched { 1 } else { 2 });
+        for dispatch in dispatches {
+            assert!(work.iter().any(|w| {
+                dispatch.parent_span_id == w.span_context.span_id()
+                    && dispatch.span_context.trace_id() == w.span_context.trace_id()
+            }));
+        }
+        if batched {
+            let batch_dispatch = only_span(&spans, "job.dispatch_batch");
+            let batches = only_span(&spans, "job.dispatch_batches");
+            assert_eq!(
+                batch_dispatch.parent_span_id,
+                batches.span_context.span_id()
+            );
+        }
+    }
+    if batched {
+        let batch = only_span(&spans, "job.execute_batch");
+        assert_eq!(batch.parent_span_id, SpanId::INVALID);
+        assert!(
+            work.iter()
+                .all(|w| w.span_context.trace_id() != batch.span_context.trace_id())
+        );
+        assert_eq!(batch.links.dropped_count, 0);
+        assert_eq!(batch.links.links.len(), 2);
+        for (id, producer) in [(first, first_producer), (second, second_producer)] {
+            let link = batch
+                .links
+                .links
+                .iter()
+                .find(|l| linked_job_id(l) == id.to_string())
+                .expect("batch keeps every producer link");
+            assert_eq!(link.span_context.trace_id(), producer.trace_id());
+            assert_eq!(link.span_context.span_id(), producer.span_id());
+            assert_eq!(link.span_context.trace_state(), producer.trace_state());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn poll_job_hydration_and_dispatch_are_grouped() -> anyhow::Result<()> {
+    assert_dispatch_grouping(false, false).await
+}
+
+#[tokio::test]
+async fn reserved_job_hydration_and_dispatch_are_grouped() -> anyhow::Result<()> {
+    assert_dispatch_grouping(true, false).await
+}
+
+#[tokio::test]
+async fn poll_batch_hydration_and_dispatch_are_grouped() -> anyhow::Result<()> {
+    assert_dispatch_grouping(false, true).await
+}
+
+#[tokio::test]
+async fn reserved_batch_hydration_and_dispatch_are_grouped() -> anyhow::Result<()> {
+    assert_dispatch_grouping(true, true).await
+}
+
+#[tokio::test]
+async fn idle_polls_open_no_work_spans_and_stay_debug() -> anyhow::Result<()> {
+    // Capture DEBUG too, so the absence assertion cannot pass without any
+    // actual polls, and an accidental promotion to INFO fails explicitly.
+    let telemetry = Telemetry::install_at_level(LevelFilter::DEBUG);
+    let pool = helpers::init_pool().await?;
+    let (clock, controller) = es_entity::clock::ClockHandle::manual();
+    let config = JobSvcConfig::builder().pool(pool).clock(clock).build()?;
+    let mut jobs = Jobs::init(config).await?;
+    jobs.add_initializer(PlainJobInitializer {
+        job_type: helpers::job_type("idle-dispatch-grouping"),
+        short_circuit: true,
+    });
+    jobs.start_poll().await?;
+    for expected_polls in 1..=3 {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if telemetry
+                    .spans()
+                    .iter()
+                    .filter(|s| s.name == "job.poll_and_dispatch")
+                    .count()
+                    >= expected_polls
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await?;
+        controller.advance(Duration::from_secs(60)).await;
+    }
+    jobs.shutdown().await?;
+    let spans = telemetry.spans();
+    assert!(!spans.iter().any(|s| matches!(
+        s.name.as_ref(),
+        "job.load_and_dispatch_claimed"
+            | "job.dispatch_reserved"
+            | "job.dispatch_job"
+            | "job.dispatch_batches"
+    )));
+    for poll in spans.iter().filter(|s| s.name == "job.poll_and_dispatch") {
+        assert!(
+            poll.attributes
+                .iter()
+                .any(|a| a.key.as_str() == "level" && a.value.as_str() == "DEBUG")
+        );
+        assert!(
+            poll.attributes
+                .iter()
+                .any(|a| a.key.as_str() == "n_jobs_to_start" && a.value.as_str() == "0")
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn bulk_specs_preserve_individual_producers_and_current_context_fallback()
 -> anyhow::Result<()> {
@@ -220,6 +473,7 @@ async fn bulk_specs_preserve_individual_producers_and_current_context_fallback()
     let mut jobs = Jobs::init(config).await?;
     let spawner = jobs.add_initializer(PlainJobInitializer {
         job_type: helpers::job_type("bulk-explicit-trace-context"),
+        short_circuit: true,
     });
     let (first_context, first_producer) =
         captured_producer("00000000000000000000000000000005", "0000000000000005");
@@ -286,6 +540,7 @@ async fn single_spec_preserves_explicit_producer() -> anyhow::Result<()> {
     let mut jobs = Jobs::init(config).await?;
     let spawner = jobs.add_initializer(PlainJobInitializer {
         job_type: helpers::job_type("single-explicit-trace-context"),
+        short_circuit: true,
     });
     let (context, producer) =
         captured_producer("00000000000000000000000000000008", "0000000000000008");
@@ -312,6 +567,7 @@ async fn ordinary_job_adopts_persisted_parent_and_tracestate() -> anyhow::Result
     let mut jobs = Jobs::init(config).await?;
     let spawner = jobs.add_initializer(PlainJobInitializer {
         job_type: helpers::job_type("ordinary-trace-context"),
+        short_circuit: true,
     });
 
     let id = JobId::new();
@@ -352,6 +608,7 @@ async fn singleton_batch_adopts_persisted_parent_and_tracestate() -> anyhow::Res
     let mut jobs = Jobs::init(config).await?;
     let spawner = jobs.add_batched_initializer(NoopInitializer {
         job_type: helpers::job_type("singleton-trace-context"),
+        short_circuit: true,
     });
 
     let id = JobId::new();
@@ -392,6 +649,7 @@ async fn multi_item_batch_links_every_persisted_producer() -> anyhow::Result<()>
     let mut jobs = Jobs::init(config).await?;
     let spawner = jobs.add_batched_initializer(NoopInitializer {
         job_type: helpers::job_type("multi-trace-context"),
+        short_circuit: true,
     });
 
     let first = JobId::new();

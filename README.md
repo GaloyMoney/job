@@ -253,6 +253,13 @@ individual parents and tracestate without replacing bulk inserts with per-item
 spawns. Specs without an override keep the default behavior. Deduplicated specs
 do not replace the surviving job's producer context.
 
+Claimed work is grouped under INFO `job.load_and_dispatch_claimed` (poll loop)
+or `job.dispatch_reserved` (post-commit short circuit). These bounded spans
+cover hydration and dispatch, link to producers once loaded, and never open on
+idle polls. `job.poll_and_dispatch` and `job.keep_alive` remain DEBUG.
+Executions still use the persisted producer as parent; multi-item
+`job.execute_batch` spans remain independent roots with producer links.
+
 ## Retries: one curve, two bands
 
 A runner's `Err(_)` always means "this attempt failed": the job is retried and **retrying never stops on
