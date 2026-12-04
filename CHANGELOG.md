@@ -1,3 +1,11 @@
+# [job release v0.21.2](https://github.com/GaloyMoney/job/releases/tag/0.21.2)
+
+
+
+### Bug Fixes
+
+- Group claimed job hydration and dispatch (#264)
+
 # [job release v0.21.1](https://github.com/GaloyMoney/job/releases/tag/0.21.1)
 
 
