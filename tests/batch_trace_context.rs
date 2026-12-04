@@ -234,14 +234,19 @@ async fn assert_dispatch_grouping(short_circuit: bool, batched: bool) -> anyhow:
     let pool = helpers::init_pool().await?;
     let config = JobSvcConfig::builder().pool(pool).build()?;
     let mut jobs = Jobs::init(config).await?;
+    let job_type = helpers::job_type(if batched {
+        "batch-dispatch-grouping"
+    } else {
+        "dispatch-grouping"
+    });
     let spawner = if batched {
         jobs.add_batched_initializer(NoopInitializer {
-            job_type: helpers::job_type("batch-dispatch-grouping"),
+            job_type: job_type.clone(),
             short_circuit,
         })
     } else {
         jobs.add_initializer(PlainJobInitializer {
-            job_type: helpers::job_type("dispatch-grouping"),
+            job_type: job_type.clone(),
             short_circuit,
         })
     };
@@ -324,6 +329,14 @@ async fn assert_dispatch_grouping(short_circuit: bool, batched: bool) -> anyhow:
                 .iter()
                 .any(|a| a.key.as_str() == "poller_id")
         );
+        if short_circuit {
+            assert!(
+                ancestor
+                    .attributes
+                    .iter()
+                    .any(|a| a.key.as_str() == "job_type" && a.value.as_str() == job_type.as_str())
+            );
+        }
         assert_eq!(ancestor.links.dropped_count, 0);
     }
     let work_links: Vec<_> = work.iter().flat_map(|s| &s.links.links).collect();
@@ -448,6 +461,9 @@ async fn idle_polls_open_no_work_spans_and_stay_debug() -> anyhow::Result<()> {
             | "job.dispatch_reserved"
             | "job.dispatch_job"
             | "job.dispatch_batches"
+            | "job.dispatch_batch"
+            | "job_repo.find_all"
+            | "job_repo.find_by_id"
     )));
     for poll in spans.iter().filter(|s| s.name == "job.poll_and_dispatch") {
         assert!(

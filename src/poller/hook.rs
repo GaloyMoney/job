@@ -150,6 +150,13 @@ impl DispatchTarget {
             DispatchTarget::Batch(_, rows) => rows.len() as i64,
         }
     }
+
+    fn job_type(&self) -> &JobType {
+        match self {
+            DispatchTarget::Single(row) => &row.job_type,
+            DispatchTarget::Batch(job_type, _) => job_type,
+        }
+    }
 }
 
 /// Trims `units_by_type` in place so it holds at most `unit_budget`
@@ -396,6 +403,7 @@ impl es_entity::operation::hooks::CommitHook for ClaimHook {
             let span = tracing::info_span!(
                 parent: None,
                 "job.dispatch_reserved",
+                job_type = %target.job_type(),
                 n_items = target.row_count(),
                 poller_id = %poller.instance_id,
             );
