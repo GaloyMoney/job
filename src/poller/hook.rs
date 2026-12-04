@@ -47,6 +47,7 @@ use chrono::{DateTime, Utc};
 use es_entity::AtomicOperation;
 use serde_json::Value as JsonValue;
 use sqlx::postgres::PgPool;
+use tracing::Instrument;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -147,6 +148,13 @@ impl DispatchTarget {
         match self {
             DispatchTarget::Single(_) => 1,
             DispatchTarget::Batch(_, rows) => rows.len() as i64,
+        }
+    }
+
+    fn job_type(&self) -> &JobType {
+        match self {
+            DispatchTarget::Single(row) => &row.job_type,
+            DispatchTarget::Batch(job_type, _) => job_type,
         }
     }
 }
@@ -390,44 +398,56 @@ impl es_entity::operation::hooks::CommitHook for ClaimHook {
         };
         for (reservation, target, subs) in self.claimed {
             let poller = Arc::clone(&poller);
-            tokio::spawn(async move {
-                match target {
-                    DispatchTarget::Single(row) => {
-                        let id = row.id;
-                        if let Err(e) = poller
-                            .dispatch_job_from_reservation(reservation, row, subs)
-                            .await
-                        {
-                            tracing::error!(
-                                job_id = %id,
-                                exception.message = %e,
-                                exception.type = std::any::type_name_of_val(&e),
-                                "failed to dispatch a short-circuit-claimed job"
-                            );
+            // A claimed target is real work, unlike an idle poll tick. The
+            // committing op need not be its producer (claims are oldest-first).
+            let span = tracing::info_span!(
+                parent: None,
+                "job.dispatch_reserved",
+                job_type = %target.job_type(),
+                n_items = target.row_count(),
+                poller_id = %poller.instance_id,
+            );
+            tokio::spawn(
+                async move {
+                    match target {
+                        DispatchTarget::Single(row) => {
+                            let id = row.id;
+                            if let Err(e) = poller
+                                .dispatch_job_from_reservation(reservation, row, subs)
+                                .await
+                            {
+                                tracing::error!(
+                                    job_id = %id,
+                                    exception.message = %e,
+                                    exception.type = std::any::type_name_of_val(&e),
+                                    "failed to dispatch a short-circuit-claimed job"
+                                );
+                            }
                         }
-                    }
-                    DispatchTarget::Batch(job_type, rows) => {
-                        let n_items = rows.len();
-                        if let Err(e) = poller
-                            .dispatch_batch_from_reservation(
-                                reservation,
-                                job_type.clone(),
-                                rows,
-                                subs,
-                            )
-                            .await
-                        {
-                            tracing::error!(
-                                job_type = %job_type,
-                                n_items,
-                                exception.message = %e,
-                                exception.type = std::any::type_name_of_val(&e),
-                                "failed to dispatch a short-circuit-claimed batch"
-                            );
+                        DispatchTarget::Batch(job_type, rows) => {
+                            let n_items = rows.len();
+                            if let Err(e) = poller
+                                .dispatch_batch_from_reservation(
+                                    reservation,
+                                    job_type.clone(),
+                                    rows,
+                                    subs,
+                                )
+                                .await
+                            {
+                                tracing::error!(
+                                    job_type = %job_type,
+                                    n_items,
+                                    exception.message = %e,
+                                    exception.type = std::any::type_name_of_val(&e),
+                                    "failed to dispatch a short-circuit-claimed batch"
+                                );
+                            }
                         }
                     }
                 }
-            });
+                .instrument(span),
+            );
         }
     }
 

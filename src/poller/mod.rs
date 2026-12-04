@@ -421,6 +421,12 @@ impl JobPoller {
         Ok(next_poll_in)
     }
 
+    // Only called with claimed rows: idle polls keep their DEBUG-only span.
+    #[instrument(
+        name = "job.load_and_dispatch_claimed",
+        skip_all,
+        fields(n_items = rows.len(), poller_id = %self.instance_id)
+    )]
     async fn load_and_dispatch_claimed(
         self: &Arc<Self>,
         rows: Vec<PolledJob>,
@@ -436,6 +442,9 @@ impl JobPoller {
                 );
                 continue;
             };
+            // Hydration has already created children, and rows may have different
+            // producers. Link them without changing this work span's parent.
+            job.apply_tracing_link(&Span::current());
             if self.registry.is_batched(&job.job_type) {
                 batched
                     .entry(job.job_type.clone())
@@ -673,6 +682,7 @@ impl JobPoller {
         subs: ShutdownSubs,
     ) -> Result<(), JobFault> {
         let job = self.repo.find_by_id(row.id).await?;
+        job.apply_tracing_link(&Span::current());
         let polled_job = PolledJob {
             id: row.id,
             data_json: row.data_json,
@@ -725,6 +735,7 @@ impl JobPoller {
                 );
                 continue;
             };
+            job.apply_tracing_link(&Span::current());
             items.push(RawBatchItem {
                 attempt: row.attempt as u32,
                 queue_id: row.queue_id,

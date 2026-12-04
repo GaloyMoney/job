@@ -60,6 +60,8 @@ rand = { workspace = true }
 schemars = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Exercise repository child spans as consumers with instrumentation enabled do.
+es-entity = { workspace = true, features = ["instrument"] }
 anyhow = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
