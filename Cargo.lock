@@ -1026,7 +1026,7 @@ dependencies = [
 
 [[package]]
 name = "job"
-version = "0.21.3-dev"
+version = "0.21.3"
 dependencies = [
  "anyhow",
  "async-trait",

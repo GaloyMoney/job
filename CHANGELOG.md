@@ -1,3 +1,11 @@
+# [job release v0.21.3](https://github.com/GaloyMoney/job/releases/tag/0.21.3)
+
+
+
+### Miscellaneous Tasks
+
+- Drop sqlx tls-rustls-ring and bump es-entity to 0.24.3 (#266)
+
 # [job release v0.21.2](https://github.com/GaloyMoney/job/releases/tag/0.21.2)
 
 
