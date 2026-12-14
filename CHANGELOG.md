@@ -1,3 +1,11 @@
+# [job release v0.22.0](https://github.com/GaloyMoney/job/releases/tag/0.22.0)
+
+
+
+### Miscellaneous Tasks
+
+- [**breaking**] Introduce own migrator (#262)
+
 # [job release v0.21.3](https://github.com/GaloyMoney/job/releases/tag/0.21.3)
 
 
