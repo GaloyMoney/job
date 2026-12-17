@@ -1,3 +1,11 @@
+# [job release v0.22.1](https://github.com/GaloyMoney/job/releases/tag/0.22.1)
+
+
+
+### Miscellaneous Tasks
+
+- Bump es-entity to 0.24.4 (#267)
+
 # [job release v0.22.0](https://github.com/GaloyMoney/job/releases/tag/0.22.0)
 
 
