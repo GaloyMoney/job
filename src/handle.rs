@@ -289,9 +289,28 @@ impl JobHandle {
     /// Returns a `Fatal` carrying an [`es_entity::NotFound`] source if the
     /// job never existed -- use [`maybe_load`](Self::maybe_load) if the id
     /// may not exist.
+    ///
+    /// Opens its own read-only transaction; a caller that holds an op should
+    /// use [`load_in_op`](Self::load_in_op) so the read runs on that op.
     #[instrument(name = "job.handle.load", skip(self), fields(id = %self.id))]
     pub async fn load(&self) -> Result<JobSnapshot, JobFault> {
         self.repo.load_snapshot_by_id(self.id).await
+    }
+
+    /// [`load`](Self::load) on the caller's operation: every statement runs
+    /// on `op`, so the snapshot reflects `op`'s own uncommitted writes and no
+    /// second connection is checked out. Opens nothing, does not commit, and
+    /// leaves `op` usable.
+    ///
+    /// # Errors
+    ///
+    /// As [`load`](Self::load).
+    #[instrument(name = "job.handle.load_in_op", skip(self, op), fields(id = %self.id))]
+    pub async fn load_in_op(
+        &self,
+        op: &mut (impl es_entity::AtomicOperation + ?Sized),
+    ) -> Result<JobSnapshot, JobFault> {
+        self.repo.load_snapshot_by_id_in_op(op, self.id).await
     }
 
     /// Load the snapshot, or `Ok(None)` if no job with this id exists.
@@ -301,9 +320,22 @@ impl JobHandle {
     /// honest-absence counterpart for [`await_completion`](Self::await_completion):
     /// you can only await a job you spawned or looked up, and an unknown id
     /// stays a `Fatal` there regardless.
+    ///
+    /// Opens its own read-only transaction; a caller that holds an op should
+    /// use [`maybe_load_in_op`](Self::maybe_load_in_op).
     #[instrument(name = "job.handle.maybe_load", skip(self), fields(id = %self.id))]
     pub async fn maybe_load(&self) -> Result<Option<JobSnapshot>, JobFault> {
         self.repo.maybe_load_snapshot_by_id(self.id).await
+    }
+
+    /// [`maybe_load`](Self::maybe_load) on the caller's operation. See
+    /// [`load_in_op`](Self::load_in_op).
+    #[instrument(name = "job.handle.maybe_load_in_op", skip(self, op), fields(id = %self.id))]
+    pub async fn maybe_load_in_op(
+        &self,
+        op: &mut (impl es_entity::AtomicOperation + ?Sized),
+    ) -> Result<Option<JobSnapshot>, JobFault> {
+        self.repo.maybe_load_snapshot_by_id_in_op(op, self.id).await
     }
 
     /// Read back only the committed execution state, decoded as `S`.
@@ -322,6 +354,9 @@ impl JobHandle {
     ///
     /// Returns a `Fatal(CorruptState)` if the stored state does not decode
     /// into `S`.
+    ///
+    /// Reads through the pool; a caller that holds an op should use
+    /// [`execution_state_in_op`](Self::execution_state_in_op).
     #[instrument(
         name = "job.handle.execution_state",
         skip(self),
@@ -329,6 +364,34 @@ impl JobHandle {
     )]
     pub async fn execution_state<S: DeserializeOwned>(&self) -> Result<Option<S>, JobFault> {
         match self.repo.execution_state_json_by_id(self.id).await? {
+            Some(json) => Ok(Some(
+                serde_json::from_value(json).map_err(CouldNotDeserializeExecutionState)?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// [`execution_state`](Self::execution_state) on the caller's executor
+    /// (a pool reference or an in-flight operation): one statement, which
+    /// sees the executor's own uncommitted writes.
+    ///
+    /// # Errors
+    ///
+    /// As [`execution_state`](Self::execution_state).
+    #[instrument(
+        name = "job.handle.execution_state_in_op",
+        skip(self, op),
+        fields(id = %self.id)
+    )]
+    pub async fn execution_state_in_op<S: DeserializeOwned>(
+        &self,
+        op: impl es_entity::IntoOneTimeExecutor<'_>,
+    ) -> Result<Option<S>, JobFault> {
+        match self
+            .repo
+            .execution_state_json_by_id_in_op(op, self.id)
+            .await?
+        {
             Some(json) => Ok(Some(
                 serde_json::from_value(json).map_err(CouldNotDeserializeExecutionState)?,
             )),
@@ -568,20 +631,67 @@ impl JobHandles {
 
     /// Load a [`JobSnapshot`] for every job, positionally aligned with the
     /// handles (contract 2). Loads run concurrently.
+    ///
+    /// A caller that holds an op should use
+    /// [`load_all_in_op`](Self::load_all_in_op).
     #[instrument(name = "job.handles.load_all", skip(self), fields(count = self.0.len()))]
     pub async fn load_all(&self) -> Result<Vec<JobSnapshot>, JobFault> {
         let futs: Vec<_> = self.0.iter().map(|h| h.load()).collect();
         futures::future::join_all(futs).await.into_iter().collect()
     }
 
+    /// [`load_all`](Self::load_all) on the caller's operation: one batched
+    /// read of at most three statements whatever the number of handles, all
+    /// on `op`. Opens nothing, does not commit, and leaves `op` usable.
+    ///
+    /// # Errors
+    ///
+    /// Fails the whole call with the `Fatal` carrying an
+    /// [`es_entity::NotFound`] that [`JobHandle::load`] returns if any handle
+    /// names no job.
+    #[instrument(name = "job.handles.load_all_in_op", skip(self, op), fields(count = self.0.len()))]
+    pub async fn load_all_in_op(
+        &self,
+        op: &mut (impl es_entity::AtomicOperation + ?Sized),
+    ) -> Result<Vec<JobSnapshot>, JobFault> {
+        let snapshots = self.maybe_load_all_in_op(op).await?;
+        snapshots
+            .into_iter()
+            .zip(&self.0)
+            .map(|(snapshot, handle)| {
+                snapshot.ok_or_else(|| {
+                    es_entity::NotFound::new("Job", Some("id"), handle.id.to_string()).into()
+                })
+            })
+            .collect()
+    }
+
     /// Load a [`JobSnapshot`] for every job, or `None` for one that no
     /// longer (or never did) resolve to a job. Positionally aligned with the
     /// handles (contract 2); the [`JobHandles`] counterpart of
     /// [`JobHandle::maybe_load`]. Loads run concurrently.
+    ///
+    /// A caller that holds an op should use
+    /// [`maybe_load_all_in_op`](Self::maybe_load_all_in_op).
     #[instrument(name = "job.handles.maybe_load_all", skip(self), fields(count = self.0.len()))]
     pub async fn maybe_load_all(&self) -> Result<Vec<Option<JobSnapshot>>, JobFault> {
         let futs: Vec<_> = self.0.iter().map(|h| h.maybe_load()).collect();
         futures::future::join_all(futs).await.into_iter().collect()
+    }
+
+    /// [`maybe_load_all`](Self::maybe_load_all) on the caller's operation.
+    /// See [`load_all_in_op`](Self::load_all_in_op); an unknown id yields
+    /// `None` at its position instead of failing the call.
+    #[instrument(name = "job.handles.maybe_load_all_in_op", skip(self, op), fields(count = self.0.len()))]
+    pub async fn maybe_load_all_in_op(
+        &self,
+        op: &mut (impl es_entity::AtomicOperation + ?Sized),
+    ) -> Result<Vec<Option<JobSnapshot>>, JobFault> {
+        let Some(first) = self.0.first() else {
+            return Ok(Vec::new());
+        };
+        let ids: Vec<JobId> = self.0.iter().map(|h| h.id).collect();
+        first.repo.maybe_load_snapshots_by_ids_in_op(op, &ids).await
     }
 }
 
