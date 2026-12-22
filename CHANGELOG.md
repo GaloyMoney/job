@@ -1,3 +1,11 @@
+# [job release v0.22.3](https://github.com/GaloyMoney/job/releases/tag/0.22.3)
+
+
+
+### Features
+
+- Snapshot reads run in the caller's op (#270)
+
 # [job release v0.22.2](https://github.com/GaloyMoney/job/releases/tag/0.22.2)
 
 
