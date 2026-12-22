@@ -288,31 +288,85 @@ impl JobRepo {
     /// The cheap point-read behind [`JobHandle::execution_state`]; unlike
     /// [`load_snapshot_by_id`](Self::load_snapshot_by_id) it does not scan
     /// `job_events`, so it stays flat as retries grow the event log.
+    ///
+    /// Reads through the pool; see [`Self::execution_state_json_by_id_in_op`]
+    /// for a caller that holds an op.
     pub(super) async fn execution_state_json_by_id(
         &self,
+        id: JobId,
+    ) -> Result<Option<serde_json::Value>, JobFault> {
+        self.execution_state_json_by_id_in_op(&self.pool, id).await
+    }
+
+    /// `_in_op` twin of [`Self::execution_state_json_by_id`]: one statement,
+    /// so any [`es_entity::IntoOneTimeExecutor`] (a pool reference or an
+    /// in-flight operation) will do. Sees the executor's own uncommitted
+    /// writes.
+    pub(super) async fn execution_state_json_by_id_in_op(
+        &self,
+        op: impl es_entity::IntoOneTimeExecutor<'_>,
         id: JobId,
     ) -> Result<Option<serde_json::Value>, JobFault> {
         let row = sqlx::query!(
             r#"SELECT execution_state_json FROM job_execution_states WHERE id = $1"#,
             id as JobId,
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(op.into_executor())
         .await?;
         Ok(row.map(|r| r.execution_state_json))
     }
 
+    /// Load a point-in-time [`JobSnapshot`] for `id` in a read-only op opened
+    /// (and dropped, never committed) here. See
+    /// [`Self::maybe_load_snapshot_by_id_in_op`] for what a snapshot is and
+    /// the consistency rules it keeps.
+    pub(super) async fn load_snapshot_by_id(&self, id: JobId) -> Result<JobSnapshot, JobFault> {
+        let mut op = self.begin_op().await?;
+        self.load_snapshot_by_id_in_op(&mut op, id).await
+    }
+
+    /// The counterpart of [`Self::load_snapshot_by_id`] for a caller that
+    /// tolerates absence: `Ok(None)` rather than a `Fatal`-wrapped
+    /// [`es_entity::NotFound`] when `id` names no job. Opens its own
+    /// read-only op and drops it without a commit.
+    pub(super) async fn maybe_load_snapshot_by_id(
+        &self,
+        id: JobId,
+    ) -> Result<Option<JobSnapshot>, JobFault> {
+        let mut op = self.begin_op().await?;
+        self.maybe_load_snapshot_by_id_in_op(&mut op, id).await
+    }
+
+    /// `_in_op` twin of [`Self::load_snapshot_by_id`]: runs on the caller's
+    /// `op`, so it sees that op's uncommitted writes. Maps an absent job to
+    /// a `Fatal`-wrapped [`es_entity::NotFound`].
+    pub(super) async fn load_snapshot_by_id_in_op(
+        &self,
+        op: &mut (impl es_entity::AtomicOperation + ?Sized),
+        id: JobId,
+    ) -> Result<JobSnapshot, JobFault> {
+        self.maybe_load_snapshot_by_id_in_op(op, id)
+            .await?
+            .ok_or_else(|| es_entity::NotFound::new("Job", Some("id"), id.to_string()).into())
+    }
+
     /// Load a point-in-time [`JobSnapshot`] for `id`: the execution row (if the
     /// job is still schedulable/running) paired with the durable entity, plus
-    /// the execution state.
+    /// the execution state. `Ok(None)` when `id` names no job.
     ///
-    /// The row and entity reads run inside a single internally-opened op, and
-    /// the **entity is authoritative for terminal state**: once `JobCompleted`
-    /// is appended the job is done and its execution row is logically gone, so
-    /// if the entity is terminal the row is discarded here. This keeps the
-    /// snapshot internally consistent even if a concurrent completion commits
-    /// between the two statements under `READ COMMITTED` (which could
-    /// otherwise return a live row alongside a terminal entity) — the
-    /// snapshot never reports `Pending`/`Running` for a finished job.
+    /// Every statement runs on the caller's `op`; nothing is opened here, and
+    /// the op is neither committed nor otherwise consumed. (The pool forms,
+    /// [`Self::maybe_load_snapshot_by_id`] and friends, only open a read-only
+    /// op, call this, and drop it.)
+    ///
+    /// The row and entity reads run on that one op, and the **entity is
+    /// authoritative for terminal state**: once `JobCompleted` is appended the
+    /// job is done and its execution row is logically gone, so if the entity
+    /// is terminal the row is discarded here. This keeps the snapshot
+    /// internally consistent even if a concurrent completion commits between
+    /// the two statements under `READ COMMITTED` (which could otherwise
+    /// return a live row alongside a terminal entity) — the snapshot never
+    /// reports `Pending`/`Running` for a finished job.
     ///
     /// The execution state, however, is read independently of the row/status
     /// pairing above: a **keyed** job's state row is retained on terminal
@@ -321,22 +375,11 @@ impl JobRepo {
     /// than reusing the (now stale/absent) value the row's join produced —
     /// otherwise a terminal keyed job's retained state would be
     /// unreachable through this path, even though it is still in the DB.
-    pub(super) async fn load_snapshot_by_id(&self, id: JobId) -> Result<JobSnapshot, JobFault> {
-        self.maybe_load_snapshot_by_id(id)
-            .await?
-            .ok_or_else(|| es_entity::NotFound::new("Job", Some("id"), id.to_string()).into())
-    }
-
-    /// The counterpart of [`Self::load_snapshot_by_id`] for a caller that
-    /// tolerates absence: `Ok(None)` rather than a `Fatal`-wrapped
-    /// [`es_entity::NotFound`] when `id` names no job.
-    pub(super) async fn maybe_load_snapshot_by_id(
+    pub(super) async fn maybe_load_snapshot_by_id_in_op(
         &self,
+        op: &mut (impl es_entity::AtomicOperation + ?Sized),
         id: JobId,
     ) -> Result<Option<JobSnapshot>, JobFault> {
-        // Read-only op, created internally; dropped (rolled back) without a commit.
-        let mut op = self.begin_op().await?;
-
         let row = sqlx::query_as!(
             JobExecutionRow,
             r#"
@@ -358,7 +401,7 @@ impl JobRepo {
         .fetch_optional(op.as_executor())
         .await?;
 
-        let Some(job) = self.maybe_find_by_id_in_op(&mut op, id).await? else {
+        let Some(job) = self.maybe_find_by_id_in_op(&mut *op, id).await? else {
             return Ok(None);
         };
 
@@ -396,6 +439,128 @@ impl JobRepo {
             row,
             execution_state_json,
         )))
+    }
+
+    /// Batched [`Self::maybe_load_snapshot_by_id_in_op`]: one snapshot per
+    /// entry of `ids`, positionally aligned, `None` where `id` names no job.
+    /// At most three statements whatever `ids.len()` is: the execution rows
+    /// (`ANY($1)`), the entities (`find_all_in_op`), and, only if some entity
+    /// is terminal, the retained execution states (`ANY($1)`).
+    ///
+    /// Every per-job consistency rule of the single read holds: the entity is
+    /// authoritative for terminal state (a terminal job's row is discarded and
+    /// its state re-read from `job_execution_states`), and a non-terminal job
+    /// without a row is a `Fatal` invariant. Duplicate ids are queried once
+    /// and each position gets its own snapshot.
+    pub(super) async fn maybe_load_snapshots_by_ids_in_op(
+        &self,
+        op: &mut (impl es_entity::AtomicOperation + ?Sized),
+        ids: &[JobId],
+    ) -> Result<Vec<Option<JobSnapshot>>, JobFault> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique: Vec<JobId> = Vec::with_capacity(ids.len());
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        for id in ids {
+            if seen.insert(*id) {
+                unique.push(*id);
+            }
+        }
+        let raw_ids: Vec<uuid::Uuid> = unique.iter().map(|id| uuid::Uuid::from(*id)).collect();
+
+        let rows = sqlx::query!(
+            r#"
+            -- Same `parked` masking as the single-job read.
+            SELECT je.id AS "id!: JobId",
+                   (CASE WHEN je.state = 'parked' THEN 'pending' ELSE je.state END)
+                       AS "state!: JobExecutionState",
+                   je.execute_at, je.attempt_index AS "attempt_index!",
+                   je.alive_at AS "alive_at!", cp.execution_state_json AS "execution_state_json?"
+            FROM job_executions je
+            LEFT JOIN job_execution_states cp ON cp.id = je.id
+            WHERE je.id = ANY($1)
+            "#,
+            &raw_ids,
+        )
+        .fetch_all(op.as_executor())
+        .await?;
+        let mut rows: HashMap<JobId, JobExecutionRow> = rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.id,
+                    JobExecutionRow {
+                        state: r.state,
+                        execute_at: r.execute_at,
+                        attempt_index: r.attempt_index,
+                        alive_at: r.alive_at,
+                        execution_state_json: r.execution_state_json,
+                    },
+                )
+            })
+            .collect();
+
+        let mut entities: HashMap<JobId, Job> =
+            self.find_all_in_op::<Job>(&mut *op, &unique).await?;
+
+        let terminal_ids: Vec<uuid::Uuid> = entities
+            .iter()
+            .filter(|(_, job)| job.terminal_state().is_some())
+            .map(|(id, _)| uuid::Uuid::from(*id))
+            .collect();
+        let mut retained: HashMap<JobId, serde_json::Value> = if terminal_ids.is_empty() {
+            HashMap::new()
+        } else {
+            sqlx::query!(
+                r#"SELECT id AS "id: JobId", execution_state_json FROM job_execution_states WHERE id = ANY($1)"#,
+                &terminal_ids,
+            )
+            .fetch_all(op.as_executor())
+            .await?
+            .into_iter()
+            .map(|r| (r.id, r.execution_state_json))
+            .collect()
+        };
+
+        // Resolve each distinct id once, then duplicate per position.
+        let mut resolved: HashMap<JobId, Option<JobSnapshot>> =
+            HashMap::with_capacity(unique.len());
+        for id in &unique {
+            let snapshot = match entities.remove(id) {
+                None => None,
+                Some(job) if job.terminal_state().is_some() => {
+                    // Terminal entity ⇒ discard any row; the retained state
+                    // is re-read by id (see the single-job read).
+                    rows.remove(id);
+                    Some(JobSnapshot::from_parts(job, None, retained.remove(id)))
+                }
+                Some(job) => {
+                    let Some(row) = rows.remove(id) else {
+                        return Err(es_entity::errlanes::Fatal::invariant(format!(
+                            "job {id} has no execution row but its entity is not terminal"
+                        ))
+                        .into());
+                    };
+                    let execution_state_json = row.execution_state_json.clone();
+                    Some(JobSnapshot::from_parts(
+                        job,
+                        Some(row),
+                        execution_state_json,
+                    ))
+                }
+            };
+            resolved.insert(*id, snapshot);
+        }
+
+        Ok(ids
+            .iter()
+            .map(|id| {
+                resolved
+                    .get(id)
+                    .and_then(|s| s.as_ref().map(JobSnapshot::duplicate))
+            })
+            .collect())
     }
 }
 
