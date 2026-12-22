@@ -630,14 +630,18 @@ impl JobHandles {
     }
 
     /// Load a [`JobSnapshot`] for every job, positionally aligned with the
-    /// handles (contract 2). Loads run concurrently.
+    /// handles (contract 2). One batched read on one internally opened op.
     ///
     /// A caller that holds an op should use
     /// [`load_all_in_op`](Self::load_all_in_op).
     #[instrument(name = "job.handles.load_all", skip(self), fields(count = self.0.len()))]
     pub async fn load_all(&self) -> Result<Vec<JobSnapshot>, JobFault> {
-        let futs: Vec<_> = self.0.iter().map(|h| h.load()).collect();
-        futures::future::join_all(futs).await.into_iter().collect()
+        let Some(first) = self.0.first() else {
+            return Ok(Vec::new());
+        };
+        // Read-only op, created internally; dropped (rolled back) without a commit.
+        let mut op = first.repo.begin_op().await?;
+        self.load_all_in_op(&mut op).await
     }
 
     /// [`load_all`](Self::load_all) on the caller's operation: one batched
@@ -669,14 +673,18 @@ impl JobHandles {
     /// Load a [`JobSnapshot`] for every job, or `None` for one that no
     /// longer (or never did) resolve to a job. Positionally aligned with the
     /// handles (contract 2); the [`JobHandles`] counterpart of
-    /// [`JobHandle::maybe_load`]. Loads run concurrently.
+    /// [`JobHandle::maybe_load`]. One batched read on one internally opened op.
     ///
     /// A caller that holds an op should use
     /// [`maybe_load_all_in_op`](Self::maybe_load_all_in_op).
     #[instrument(name = "job.handles.maybe_load_all", skip(self), fields(count = self.0.len()))]
     pub async fn maybe_load_all(&self) -> Result<Vec<Option<JobSnapshot>>, JobFault> {
-        let futs: Vec<_> = self.0.iter().map(|h| h.maybe_load()).collect();
-        futures::future::join_all(futs).await.into_iter().collect()
+        let Some(first) = self.0.first() else {
+            return Ok(Vec::new());
+        };
+        // Read-only op, created internally; dropped (rolled back) without a commit.
+        let mut op = first.repo.begin_op().await?;
+        self.maybe_load_all_in_op(&mut op).await
     }
 
     /// [`maybe_load_all`](Self::maybe_load_all) on the caller's operation.
