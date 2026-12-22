@@ -5,6 +5,8 @@
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 
+use std::sync::Arc;
+
 use crate::{
     Job, JobTerminalState,
     job_execution::{JobExecutionRow, JobStatus},
@@ -25,7 +27,9 @@ use crate::{
 /// it must stay readable then — which `row` alone, being `None` once terminal,
 /// cannot express.
 pub struct JobSnapshot {
-    job: Job,
+    // Shared, not owned: a batch read loads each distinct job once and hands
+    // the same entity to every position that names it.
+    job: Arc<Job>,
     row: Option<JobExecutionRow>,
     execution_state_json: Option<serde_json::Value>,
 }
@@ -37,9 +41,20 @@ impl JobSnapshot {
         execution_state_json: Option<serde_json::Value>,
     ) -> Self {
         Self {
-            job,
+            job: Arc::new(job),
             row,
             execution_state_json,
+        }
+    }
+
+    /// Another snapshot of the same job, sharing the loaded entity. A batch
+    /// read uses it to give every position its own snapshot, including
+    /// positions that repeat an id.
+    pub(crate) fn duplicate(&self) -> Self {
+        Self {
+            job: Arc::clone(&self.job),
+            row: self.row.clone(),
+            execution_state_json: self.execution_state_json.clone(),
         }
     }
 
