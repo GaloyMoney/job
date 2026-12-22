@@ -191,7 +191,7 @@ impl JobRepo {
             job_type as &JobType,
             key,
         )
-        .fetch_optional(op.into_executor())
+        .fetch_optional(op)
         .await
     }
 
