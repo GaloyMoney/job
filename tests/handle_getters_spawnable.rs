@@ -72,6 +72,41 @@ async fn keyed_handle_is_spawnable() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `keyed_handle_in_op` awaited on a spawned task that holds an open op —
+/// the shape of an effect step resolving a run inside its own transaction.
+#[tokio::test]
+async fn keyed_handle_in_op_is_spawnable() -> anyhow::Result<()> {
+    let pool = helpers::init_pool().await?;
+    let config = JobSvcConfig::builder().pool(pool.clone()).build().unwrap();
+    let mut jobs = Jobs::init(config).await?;
+    let job_type = helpers::job_type("spawnable-keyed-in-op");
+    let spawner = jobs.add_keyed_initializer(KeyedInit {
+        job_type: job_type.clone(),
+    });
+
+    let mut op = es_entity::DbOp::init(&pool).await?;
+    let spawned = spawner.spawn_in_op(&mut op, "k", Cfg).await?;
+    op.commit().await?;
+
+    let spawned_jobs = jobs.clone();
+    let spawned_type = job_type.clone();
+    let spawned_pool = pool.clone();
+    let found = tokio::spawn(async move {
+        let mut op = es_entity::DbOp::init(&spawned_pool).await?;
+        let found = spawned_jobs
+            .keyed_handle_in_op(&mut op, spawned_type, "k")
+            .await?;
+        op.commit().await?;
+        Ok::<_, anyhow::Error>(found)
+    })
+    .await??
+    .expect("the committed keyed job must be found");
+    assert_eq!(found.id(), spawned.id());
+
+    jobs.shutdown().await?;
+    Ok(())
+}
+
 /// The list form, same guard.
 #[tokio::test]
 async fn keyed_handles_is_spawnable() -> anyhow::Result<()> {
