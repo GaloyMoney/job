@@ -1,3 +1,15 @@
+# [job release v0.22.5](https://github.com/GaloyMoney/job/releases/tag/0.22.5)
+
+
+
+### Bug Fixes
+
+- Open the poller spans only when they report (#261)
+
+### Miscellaneous Tasks
+
+- Bump es-entity to 0.25.0 (#275)
+
 # [job release v0.22.4](https://github.com/GaloyMoney/job/releases/tag/0.22.4)
 
 
