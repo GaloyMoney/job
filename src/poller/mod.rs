@@ -323,13 +323,31 @@ impl JobPoller {
             // wall-domain retry deadline is never hostage to the application
             // clock standing still. On a realtime clock the two arms are the
             // same timeline and the earlier simply wins.
+            //
+            // Under a manual clock, derive the app-domain duration against the
+            // exact instant `clock.timeout` observes: if another thread
+            // advances the manual clock in the window between reading `now`
+            // and constructing `ClockSleep`, re-derive against the new `now` so
+            // `wake_at_ms` never overshoots `budget.app_deadline`.
+            let app_wait = loop {
+                let now = self.clock.now();
+                let dur = budget.app_duration_from(now);
+                let wait = self.clock.timeout(dur, self.tracker.notified());
+                if budget.app_deadline.is_none()
+                    || !self.clock.is_manual()
+                    || self.clock.now() == now
+                {
+                    break wait;
+                }
+            };
+
             tokio::select! {
                 biased;
 
                 _ = poll_stop_rx.changed() => {
                     break;
                 }
-                result = self.clock.timeout(budget.app, self.tracker.notified()) => {
+                result = app_wait => {
                     woken_up = result.is_ok();
                 }
                 _ = tokio::time::sleep(budget.wall) => {
@@ -404,6 +422,17 @@ impl JobPoller {
         let jobs_len = rows.len();
         span.record("n_jobs_to_start", jobs_len);
 
+        if !rows.is_empty() {
+            self.load_and_dispatch_claimed(rows).await?;
+        }
+
+        // Price the sleep budget AFTER dispatch rather than before:
+        // `load_and_dispatch_claimed` awaits DB I/O, and under a manual clock
+        // the clock can jump across `window.next_due_app` while that await is
+        // in flight. Computing the budget beforehand would return a stale
+        // relative duration that `main_loop` then adds to the post-advance
+        // clock, parking for up to `MAX_WAIT` wall time while due rows sit
+        // unclaimed.
         let base = if jobs_len == n_jobs_to_poll {
             WaitBudget::both(Duration::ZERO)
         } else {
@@ -413,10 +442,6 @@ impl JobPoller {
             self.recheck
                 .bounded_sleep(base, jobs_len, window.excluded_due, plan.rotation_lap);
         span.record("next_poll_in", tracing::field::debug(next_poll_in.app));
-
-        if !rows.is_empty() {
-            self.load_and_dispatch_claimed(rows).await?;
-        }
 
         Ok(next_poll_in)
     }

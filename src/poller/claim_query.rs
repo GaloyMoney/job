@@ -298,15 +298,27 @@ pub(super) struct PollWindow {
 /// loop, and the next poll then claims whatever is due on either clock.
 /// Both are always `Some`-valued durations -- `MAX_WAIT` when the domain has
 /// no known deadline -- so each arm of the wait can always be armed.
+///
+/// `app_deadline` retains the absolute `next_due_app` instant the poll
+/// observed so `main_loop` can re-derive the app-domain sleep against the
+/// exact clock reading `ClockSleep::new` observes: if a manual clock advances
+/// on another thread between `wait_budget` and `clock.timeout`, a relative
+/// duration alone would be added to the post-advance clock and park past the
+/// due row.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WaitBudget {
     pub(crate) app: Duration,
+    pub(crate) app_deadline: Option<DateTime<Utc>>,
     pub(crate) wall: Duration,
 }
 
 impl WaitBudget {
     pub(crate) const fn both(d: Duration) -> Self {
-        Self { app: d, wall: d }
+        Self {
+            app: d,
+            app_deadline: None,
+            wall: d,
+        }
     }
 
     /// Elementwise minimum, for callers that shrink a wait (the recheck
@@ -315,7 +327,18 @@ impl WaitBudget {
     pub(crate) fn min(self, other: Duration) -> Self {
         Self {
             app: self.app.min(other),
+            app_deadline: self.app_deadline,
             wall: self.wall.min(other),
+        }
+    }
+
+    /// Remaining app-clock wait from `now`, preserving any tighter upper bound
+    /// already applied to `self.app` (such as recheck backoff) while clamping
+    /// to zero if `now` has already reached or passed `app_deadline`.
+    pub(crate) fn app_duration_from(self, now: DateTime<Utc>) -> Duration {
+        match self.app_deadline {
+            Some(at) => self.app.min(duration_until(Some(at), now)),
+            None => self.app,
         }
     }
 }
@@ -334,6 +357,7 @@ impl PollWindow {
         }
         WaitBudget {
             app: duration_until(self.next_due_app, app_now),
+            app_deadline: self.next_due_app,
             wall: duration_until(self.next_due_wall, retry_now),
         }
     }
@@ -909,5 +933,44 @@ mod tests {
         assert_eq!(active, 1, "at most one active row per queue, ever");
 
         Ok(())
+    }
+
+    #[test]
+    fn app_duration_from_shrinks_as_clock_advances_and_respects_cap() {
+        let t0 = chrono::Utc::now();
+        let deadline = t0 + chrono::Duration::seconds(60);
+        let window = PollWindow {
+            next_due_app: Some(deadline),
+            next_due_wall: None,
+            may_have_more: false,
+            excluded_due: false,
+        };
+
+        let budget = window.wait_budget(t0, t0);
+        assert_eq!(budget.app, Duration::from_secs(60));
+        assert_eq!(budget.app_deadline, Some(deadline));
+        assert_eq!(
+            budget.app_duration_from(t0 + chrono::Duration::seconds(40)),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            budget.app_duration_from(t0 + chrono::Duration::seconds(60)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            budget.app_duration_from(t0 + chrono::Duration::seconds(301)),
+            Duration::ZERO
+        );
+
+        let capped = budget.min(Duration::from_secs(10));
+        assert_eq!(capped.app_duration_from(t0), Duration::from_secs(10));
+        assert_eq!(
+            capped.app_duration_from(t0 + chrono::Duration::seconds(55)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            capped.app_duration_from(t0 + chrono::Duration::seconds(65)),
+            Duration::ZERO
+        );
     }
 }
