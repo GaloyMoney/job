@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "WITH entities AS (SELECT id FROM jobs WHERE unique_key = $1) SELECT i.id AS \"entity_id!: Repo__Id\", e.sequence, e.event, CASE WHEN $2 THEN e.context ELSE NULL::jsonb END as \"context: es_entity::ContextData\", e.recorded_at, NULL::jsonb as \"forgettable_payload?\" FROM entities i JOIN job_events e ON i.id = e.id ORDER BY i.id, e.sequence",
+  "query": "WITH entities AS (SELECT id FROM jobs WHERE id = $1) SELECT i.id AS \"entity_id!: Repo__Id\", e.sequence, e.event AS \"event: es_entity::RawJson\", CASE WHEN $2 THEN e.context ELSE NULL::jsonb END as \"context: es_entity::ContextData\", e.recorded_at, NULL::jsonb as \"forgettable_payload?\" FROM entities i JOIN job_events e ON i.id = e.id ORDER BY i.id, e.sequence",
   "describe": {
     "columns": [
       {
@@ -27,7 +27,7 @@
       },
       {
         "ordinal": 2,
-        "name": "event",
+        "name": "event: es_entity::RawJson",
         "type_info": "Jsonb",
         "origin": {
           "Table": {
@@ -62,7 +62,7 @@
     ],
     "parameters": {
       "Left": [
-        "Text",
+        "Uuid",
         "Bool"
       ]
     },
@@ -75,5 +75,5 @@
       null
     ]
   },
-  "hash": "b50b50184e789db952b6fbf46b7ba22904e5a0335881295808ee04ec822cc8d8"
+  "hash": "3553a95176b819b4c14c115d08e0ddae3c20b4d3c1422f0c13a7e73c1be59e63"
 }
