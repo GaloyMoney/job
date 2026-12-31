@@ -844,7 +844,7 @@ mod tests {
                 .map(|(idx, (event, recorded_at))| GenericEvent {
                     entity_id: job_id,
                     sequence: (idx as i32) + 1,
-                    event: serde_json::to_value(event).expect("serialize event"),
+                    event: serde_json::to_value(event).expect("serialize event").into(),
                     context: None,
                     recorded_at,
                     forgettable_payload: None,
@@ -1312,7 +1312,7 @@ mod tests {
                 .map(|(idx, (event, recorded_at))| GenericEvent {
                     entity_id: job_id,
                     sequence: (idx as i32) + 1,
-                    event: event.clone(),
+                    event: event.clone().into(),
                     context: None,
                     recorded_at: *recorded_at,
                     forgettable_payload: None,

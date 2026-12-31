@@ -29,7 +29,7 @@ fn make_events(values: &[serde_json::Value]) -> Vec<GenericEvent<JobId>> {
         .map(|(i, v)| GenericEvent {
             entity_id: JobId::from(Uuid::from_u128((i / stride) as u128)),
             sequence: (i % stride) as i32,
-            event: v.clone(),
+            event: v.clone().into(),
             context: None,
             recorded_at: Utc::now(),
             forgettable_payload: None,
